@@ -20,9 +20,12 @@ ones leave gaps rather than renumbering the rest. **#2 and #5 are retired, see b
 1. **`backend/requirements-loki.txt`** — Kokoro-only dependency set. Engine libs are
    lazy-imported, so the server boots and serves Kokoro without the other six engines'
    dependency minefield (git-only deps, custom find-links, `--no-deps` ordering hacks).
-3. **Registry-derived engine enums** — schema validation reads `TTS_ENGINES` instead of
-   hand-copied `pattern=` regexes. (Candidate for an upstream PR — if accepted, this diff
-   disappears.)
+3. **Registry-derived engine enums** — schema validation reads `TTS_ENGINES` **and
+   `EXPERIMENTAL_TTS_ENGINES`** (`models.py::ENGINE_PATTERN`) instead of hand-copied `pattern=`
+   regexes. Since the 2026-12-16 merge upstream keeps `zonos3` in the experimental registry, so
+   deriving from `TTS_ENGINES` alone would have rejected it; whether an experimental engine may
+   RUN is still `is_tts_engine_enabled()`'s call at request time, as upstream's regex behaved.
+   (Candidate for an upstream PR — if accepted, this diff disappears.)
 4. **Blended Kokoro voice profiles** (`services/profiles.py::_validate_profile_fields`) — accepts
    comma-delimited `preset_voice_id` combos (e.g. `"bm_george,bm_lewis"`) when every component is
    individually a valid preset. Kokoro's own `KPipeline.load_voice()` already averages
@@ -77,6 +80,22 @@ from the *profile* (old: the request's `language`, default `en`; the live `Loki`
 OpenAI's `{"error": ...}` shape; no `seed` and no `X-Voicebox-Engine` / `X-Voicebox-Profile`
 response headers; engine resolves through the model alias (`tts-1` = the profile's own engine).
 
+**New with the 2026-12-16 merge (upstream 0.6.1 -> 0.8.0 draft), all measured harmless to Loki's traffic:**
+`/v1/audio/speech` now runs `input` through `utils/speakable.py::to_speakable` first (markdown stripped; a
+bare URL is spoken as its host; list markers dropped; whitespace collapsed; an input that is empty after
+stripping is 400 `empty_input`). Loki's own `lib/tts/sanitize.py` already strips nearly all of that, so on a
+12-string Loki-style corpus it changed 5, none losing a real word. Requests over loopback must now name a
+loopback `Host` and any `Origin` must be an allowed one (every Loki caller uses `127.0.0.1` and sends no
+`Origin`); `/v1/*` errors use OpenAI's envelope. The DB gains additive columns on first boot
+(`profiles.default_model_size`, `profiles.dub_project_id`, `generations.generation_seconds` and
+`.sample_rate`, `generation_settings.device_preference`, `captures.transcript_segments`): old code ignores
+them, so rolling the code back needs no DB restore, but back up with `sqlite3 .backup` first anyway.
+Effects-then-normalise order in `_create_speech` is unchanged and `utils/effects.py` is untouched upstream.
+`utils/audio.py` did change, but not `normalize_audio`: the edits are to `trim_tts_output` (only engines with
+`needs_trim`, i.e. not Kokoro), reference-audio preprocessing and validation (cloning engines), and a new
+`quiet_cut_bounds` helper. The boot-trial matched the live daemon (duration, -20.00 dBFS, centroid 2723 vs 2723 Hz)
+while a no-effects control sat ~655 Hz lower.
+
 **What now guards the voice.** The fork suite no longer has a test that the profile's effects chain
 reaches the audio (the deleted `test_generate_sync.py` had the only three). Loki's
 `tests/test_voicebox_effects_order.py` reads `routes/openai_compat.py` and fails if
@@ -117,8 +136,16 @@ backend/venv/bin/python -m pytest backend/tests/ -q \
   --ignore=backend/tests/test_amd_gpu_detect.py \
   --ignore=backend/tests/test_profile_duplicate_names.py \
   --ignore=backend/tests/test_audioop_python313.py \
-  --ignore=backend/tests/test_mlx_smoke.py
+  --ignore=backend/tests/test_mlx_smoke.py \
+  --ignore=backend/tests/test_cuda_build.py \
+  --ignore=backend/tests/test_dub_runtime_bundle.py \
+  --ignore=backend/tests/test_onnx_dll_bundle.py \
+  --ignore=backend/tests/test_soxr_dll_bundle.py
 ```
+
+The last four arrived with the 2026-12-16 merge and are the same class as `test_audioop_python313.py`:
+each imports `build_binary` -> `PyInstaller`, a **collection** error that aborts the whole run at exit 2.
+Find the next ones with `grep -ln "build_binary\|PyInstaller" backend/tests/*.py` before trusting a green line.
 
 The last two arrived with the 2026-09-06 upstream merge and are the same class as the rest
 (absent deps, not fork regressions), but the first one is worth knowing about because of
@@ -133,7 +160,15 @@ that says `1 error in 3.01s` never ran.
 top-level imports that collide with the package layout; verified 2026-07-09, both invocation
 modes. Not a fork regression.)
 
-Baseline as of KB-1204 (2026-11-08, on top of the 2026-10-16 v0.6.0 merge, KB-1195), run with the
+**Baseline as of the 2026-12-16 merge (upstream `3448b18e`, v0.7.3 plus the 0.8.0 draft):
+1276 passed, 7 failed, 14 skipped.** All seven fail identically on pristine `upstream/main` in this
+venv (verified by running them there), so none is a fork regression, and all are environmental:
+`test_omnivoice_compat::test_declared_languages_are_resolvable_by_omnivoice` (omnivoice absent);
+`test_media::test_thumbnail` and `test_transcribe_video` x2 (`.webm`) — this Mac's ffmpeg has no
+`libvorbis` encoder; `test_request_guard` x3 (the `[::1]` / IPv4-mapped cases) — starlette's
+TestClient cannot parse an IPv6 `base_url` (`int(':1]')`), a harness bug, not the guard. Any new failure is real.
+
+Previous baseline, KB-1204 (2026-11-08, on top of the 2026-10-16 v0.6.0 merge, KB-1195), run with the
 `requirements-loki.txt` pins (`transformers<=4.57.6`, `huggingface_hub<1.0`) installed:
 **276 passed, 2 failed, 6 skipped** (was 287 before the 11 `test_generate_sync.py` tests went
 with divergences #2 and #5). The two failures are pre-existing on pristine upstream and
